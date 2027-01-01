@@ -9,6 +9,5 @@ window.MB_CONFIG = {
     "appId": "1:504307012075:web:bbeba348732b05b79e49ae"
   },
   appCheckSiteKey: "6LcOBVYuAAAAALBAz1sWQE2q85IapXrlZMJjY0Su",
-  aiModel: "gemini-4-hydrogen",
-  aiThinking: { thinkingLevel: "LOW" },
+  aiModel: "gemini-helium",
 };

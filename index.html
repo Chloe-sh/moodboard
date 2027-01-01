@@ -1304,7 +1304,7 @@ async function runMood() {
   const scope = mood.scope, n = (scope === 'both' ? IDS : [scope]).reduce((s, o) => s + listOf(o, S.items || {}).length, 0);
   if (n < 3) { mood.msg = '카드가 3개는 있어야 읽을 수 있어요.'; panel?.update(); return; }
   const by = S.who;
-  mood.busy = true; mood.msg = '읽는 중이에요. 2~3분쯤 걸려요.'; mood.t0 = Date.now(); panel?.update();
+  mood.busy = true; mood.msg = '읽는 중이에요. 1분쯤 걸려요.'; mood.t0 = Date.now(); panel?.update();
   const timer = setInterval(() => { if (panel?.kind === 'mood') panel.update(); }, 1000);
   let id = null;
   try {
