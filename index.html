@@ -199,6 +199,7 @@ textarea.field.big{font-size:22px;font-weight:600;letter-spacing:-.02em;line-hei
 .seg button[aria-checked=true]{background:var(--surface);color:var(--ink);font-weight:600;box-shadow:0 0 0 1px var(--line)}
 .go{width:100%;margin-top:10px;height:40px}
 .msg{margin-top:10px;font-size:14px;color:var(--ink2)}
+.clock{margin-left:8px;color:var(--ink3);font-variant-numeric:tabular-nums}
 .res{margin-top:28px;padding-top:24px;border-top:1px solid var(--line)}
 .one{font-size:22px;font-weight:600;line-height:1.5;letter-spacing:-.02em;margin-top:10px}
 .kws{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:14px;color:var(--ink2)}
@@ -359,13 +360,13 @@ class LocalStore {
   constructor(key) {
     this.k = `mb-local:${key}`; this.subs = new Set();
     this.ch = new BroadcastChannel(this.k);
-    // localStorage 는 탭 사이 반영이 늦을 수 있어서, 바뀐 값 자체를 주고받아 메모리의 트리를 맞춘다.
-    this.tree = mem.get(this.k, {});
+    this.tree = {};
     this.ch.onmessage = e => { for (const [p, v] of e.data) this.put(this.tree, p, v); this.fire(e.data.map(([p]) => p)); };
     this.leave = new Set();
-    addEventListener('pagehide', () => this.leave.forEach(p => this.remove(p)));
+    addEventListener('pagehide', () => this.leave.forEach(p => { this.ch.postMessage([[p, null]]); this.remove(p).catch(() => {}); }));
   }
-  async init() {}
+  // 트리는 IndexedDB 에 둔다. localStorage 는 다른 탭이 방금 쓴 값이 늦게 보일 수 있다.
+  async init() { this.tree = (await idb.get(this.k)) ?? mem.get(this.k, {}); }
   now() { return Date.now(); }
   newId() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 10); }
   at(tree, path) { return path.split('/').reduce((o, p) => o?.[p], tree) ?? null; }
@@ -394,8 +395,19 @@ class LocalStore {
     const rest = entries.filter(([p]) => !p.startsWith('blobs/')).map(([p, v]) => [p, clone(tidy(v))]);
     if (!rest.length) return;
     for (const [p, v] of rest) this.put(this.tree, p, clone(v));
-    localStorage.setItem(this.k, JSON.stringify(tidy(this.tree) || {}));
-    this.ch.postMessage(rest); this.fire(rest.map(([p]) => p));
+    this.fire(rest.map(([p]) => p));
+    try {
+      // 한 트랜잭션 안에서 최신 트리를 읽고 바뀐 경로만 고친다. 탭끼리 순서가 보장된다.
+      await idb.run('readwrite', s => {
+        const r = s.get(this.k);
+        r.onsuccess = () => { const t = r.result ?? mem.get(this.k, {}); for (const [p, v] of rest) this.put(t, p, clone(v)); s.put(tidy(t) || {}, this.k); };
+        return r;
+      });
+    } catch (e) {
+      await this.init(); this.subs.forEach(s => s.cb(clone(this.at(this.tree, s.path))));
+      throw e;
+    }
+    this.ch.postMessage(rest);
   }
   set(path, val) { return this.write([[path, val]]); }
   update(path, patch) { return this.write(Object.entries(patch).map(([k, v]) => [path ? `${path}/${k}` : k, v])); }
@@ -444,8 +456,8 @@ class FirebaseStore {
     const model = M.getGenerativeModel(ai, {
       model: CFG.aiModel,
       systemInstruction: MOOD_RULES,
-      generationConfig: { responseMimeType: 'application/json', responseSchema: moodSchema(M.Schema) },
-    });
+      generationConfig: { responseMimeType: 'application/json', responseSchema: moodSchema(M.Schema), ...(CFG.aiThinking && { thinkingConfig: CFG.aiThinking }) },
+    }, { timeout: 600000 }); // SDK 기본값 180초는 실제 응답 시간에 너무 가깝다
     const { response } = await model.generateContent(parts);
     return JSON.parse(response.text());
   }
@@ -537,7 +549,7 @@ const S = {
   fresh: new Set(), known: null, mine: new Set(),
 };
 const app = document.getElementById('app');
-const save = p => Promise.resolve(p).catch(e => { console.error(e); toast(SAVE_FAIL); });
+const save = p => Promise.resolve(p).then(() => true, e => { console.error(e); toast(SAVE_FAIL); return false; });
 
 const byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0) || (b.createdAt ?? 0) - (a.createdAt ?? 0) || (a.id < b.id ? 1 : -1);
 const source = () => (S.version ? S.versions[S.version]?.items : S.items) || {};
@@ -590,12 +602,13 @@ function loadBlob(id) {
   return blobs.get(id);
 }
 const dataImg = s => (/^data:image\//.test(s) ? s : '');
-const loadImg = (src, cors) => new Promise((ok, no) => {
+const within = (p, ms) => { let t; return Promise.race([p, new Promise((_, no) => { t = setTimeout(() => no(new Error('시간 초과')), ms); })]).finally(() => clearTimeout(t)); };
+const loadImg = (src, cors) => within(new Promise((ok, no) => {
   const i = new Image();
   if (cors) i.crossOrigin = 'anonymous';
   i.referrerPolicy = 'no-referrer';
   i.onload = () => ok(i); i.onerror = () => no(new Error('이미지를 읽지 못함')); i.src = src;
-});
+}), 10000);
 function toJpeg(img, side, q) {
   const w0 = img.naturalWidth || img.width, h0 = img.naturalHeight || img.height;
   const k = Math.min(1, side / Math.max(w0, h0));
@@ -631,15 +644,17 @@ async function addImages(files) {
   if (!files.length) return;
   const base = frontOrder() - files.length + 1, me = S.who;
   let bad = 0;
+  const writes = [];
   for (const [i, f] of files.entries()) {
     try {
       const { data, w, h: hh } = await shrink(f);
       const blobId = store.newId();
       blobs.set(blobId, Promise.resolve(data));
       const [id, item] = newItem({ type: 'image', blobId, w, h: hh }, base + i);
-      save(store.update('', { [`blobs/${blobId}`]: data, [`items/${me}/${id}`]: item }));
+      writes.push(store.update('', { [`blobs/${blobId}`]: data, [`items/${me}/${id}`]: item }));
     } catch (e) { console.warn(e); bad++; }
   }
+  await save(Promise.all(writes));
   if (bad) toast('읽을 수 없는 이미지가 있어요. JPG나 PNG로 올려 주세요.');
 }
 async function addUrl(raw, order) {
@@ -655,8 +670,9 @@ async function addUrl(raw, order) {
   }
   const g = guess(url);
   const [id, item] = newItem({ type: 'link', url, title: '', thumb: g.thumb, provider: g.provider, kind: g.kind }, order);
-  save(store.set(`items/${me}/${id}`, item));
+  const saved = save(store.set(`items/${me}/${id}`, item));
   const m = await meta(url, g);
+  if (!await saved) return false;
   const now = S.items?.[me]?.[id];
   if (!now || now.url !== url) return;
   const patch = {};
@@ -668,7 +684,7 @@ async function addUrl(raw, order) {
 }
 function addText(text, quote) {
   const [id, item] = newItem({ type: 'text', text, tone: quote ? 'quote' : 'plain' });
-  save(store.set(`items/${S.who}/${id}`, item));
+  return save(store.set(`items/${S.who}/${id}`, item));
 }
 function youtubeId(url) {
   const u = new URL(url), hn = host(url).replace(/^(m|music)\./, '');
@@ -949,7 +965,7 @@ function frame() {
   };
   app.replaceChildren(h('header', { class: 'head' }, u.brand,
     h('div', { class: 'tabs', role: 'tablist', 'aria-label': '보드', onkeydown: onTabKey }, Object.values(u.tabs)),
-    h('div', { class: 'acts' }, h('button', { type: 'button', class: 'act', onclick: openMood }, '무드 읽기'), h('button', { type: 'button', class: 'act', onclick: openVersions }, '버전'), u.bell, u.me)),
+    h('div', { class: 'acts' }, h('button', { type: 'button', class: 'act', onclick: () => openMood() }, '무드 읽기'), h('button', { type: 'button', class: 'act', onclick: openVersions }, '버전'), u.bell, u.me)),
   u.band, h('main', { class: 'main' }, u.add, u.boards));
   ui = u; buildAdd();
 }
@@ -969,13 +985,13 @@ function buildAdd() {
         e.preventDefault();
         let v = inp.value.trim(); if (v && !/^[a-z][\w+.-]*:/i.test(v) && /^[^\s/]+\.[^\s]+$/.test(v)) v = `https://${v}`;
         if (!isUrlText(v)) { err.hidden = false; inp.focus(); return; }
-        D.link = ''; addUrl(v); close(bLink);
+        D.link = ''; addUrl(v).then(r => { if (r === false) D.link ||= v; }); close(bLink);
       }, onkeydown: e => e.key === 'Escape' && close(bLink) }, inp, h('button', { class: 'btn pri' }, '붙이기')), err);
       inp.focus();
     } else if (S.compose === 'text') {
       const ta = h('textarea', { class: `field ${D.quote ? 'big' : ''}`, rows: 4, 'aria-label': '글', placeholder: '문장', value: D.text, oninput() { D.text = this.value; ok.disabled = !D.text.trim(); } });
       const ok = h('button', { class: 'btn pri', disabled: !D.text.trim() }, '붙이기');
-      slot.replaceChildren(h('form', { class: 'form', onsubmit(e) { e.preventDefault(); const t = D.text.trim(); if (!t) return; addText(t, D.quote); D.text = ''; D.quote = false; close(bText); },
+      slot.replaceChildren(h('form', { class: 'form', onsubmit(e) { e.preventDefault(); const t = D.text.trim(); if (!t) return; const q = D.quote; addText(t, q).then(r => { if (!r && !D.text) { D.text = t; D.quote = q; } }); D.text = ''; D.quote = false; close(bText); },
         onkeydown(e) { if (e.key === 'Escape' && !e.isComposing) close(bText); if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) this.requestSubmit(); } }, ta,
       h('div', { class: 'formfoot' }, h('label', { class: 'check sp' }, h('input', { type: 'checkbox', checked: D.quote, onchange() { D.quote = this.checked; ta.classList.toggle('big', D.quote); } }), '인용처럼 크게'), ok)));
       ta.focus();
@@ -997,7 +1013,7 @@ function paintAll() {
   const t = store?.now() ?? Date.now();
   for (const [k, b] of Object.entries(ui.tabs)) {
     const sel = k === S.tab, cnt = k === 'both' || !S.items ? null : listOf(k).length;
-    const live = k !== 'both' && k !== S.who && S.presence[k] && t - S.presence[k].at < 60000;
+    const live = k !== 'both' && k !== S.who && Object.values(S.presence[k] || {}).some(c => t - c?.at < 60000);
     const sig = [sel, cnt, live].join();
     if (b._sig === sig) continue; b._sig = sig;
     b.setAttribute('aria-selected', sel); b.tabIndex = sel ? 0 : -1; b.setAttribute('aria-controls', 'boards');
@@ -1114,18 +1130,27 @@ function openDetail(id, editing = false) {
       const grow = () => { ta.style.height = 'auto'; ta.style.height = `${Math.min(160, Math.max(40, ta.scrollHeight + 2))}px`; ta.style.overflowY = ta.scrollHeight > 158 ? 'auto' : 'hidden'; };
       const ta = h('textarea', { class: 'field', rows: 1, placeholder: '코멘트', 'aria-label': '코멘트', value: S.draft.comments[id] || '', oninput() { S.draft.comments[id] = this.value; send.disabled = !this.value.trim(); grow(); },
         onkeydown(e) { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); post(); } } });
-      const post = () => {
-        const text = ta.value.trim(); if (!text) return;
-        save(store.set(`comments/${id}/${store.newId()}`, { by: S.who, text, mentions: tagged(text), createdAt: store.now() }));
-        ta.value = ''; delete S.draft.comments[id]; send.disabled = true; grow(); ta.focus();
-        body.scrollTop = body.scrollHeight;
+      const post = async () => {
+        const text = ta.value.trim(); if (!text || ta.readOnly) return;
+        const drafts = S.draft.comments;
+        ta.readOnly = send.disabled = true;
+        const sent = await save(store.set(`comments/${id}/${store.newId()}`, { by: S.who, text, mentions: tagged(text), createdAt: store.now() }));
+        ta.readOnly = false;
+        if (sent) {
+          delete drafts[id];
+          // 기다리는 동안 패널을 닫았다 다시 열었으면 새 입력칸에 남은 같은 글도 비운다.
+          const cur = ta.isConnected ? ta : panel?.id === id && panel.el.querySelector('.compose textarea');
+          if (cur && cur.value.trim() === text) { cur.value = ''; cur.dispatchEvent(new Event('input')); }
+        }
+        send.disabled = !ta.value.trim();
+        if (ta.isConnected) { ta.focus(); if (sent) body.scrollTop = body.scrollHeight; }
       };
       const send = h('button', { type: 'button', class: 'btn pri', disabled: !ta.value.trim(), onclick: post }, '남기기');
       foot.append(h('div', { class: 'compose' }, mentionBox(ta), ta, send));
       if (ta.value) setTimeout(grow);
     }
     const paintTop = once(it => {
-      const mine = !S.version && it.owner === S.who;
+      const mine = canEdit(it);
       const kids = [];
       if (it.type === 'image') {
         const im = picture(it, false);
@@ -1144,7 +1169,8 @@ function openDetail(id, editing = false) {
           const patch = { note: d.note.trim() || null, updatedAt: store.now() };
           if (it.type === 'link') patch.title = d.title.trim();
           if (it.type === 'text') { patch.text = d.text.trim(); patch.tone = d.quote ? 'quote' : 'plain'; }
-          save(store.update(`items/${it.owner}/${id}`, patch)); stop();
+          const drafts = S.draft.edits;
+          save(store.update(`items/${it.owner}/${id}`, patch)).then(r => { if (!r) drafts[id] ||= d; }); stop();
         }, onkeydown(e) { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) this.requestSubmit(); } },
         it.type === 'text' && h('div', {}, h('textarea', { class: `field ${d.quote ? 'big' : ''}`, rows: 7, 'aria-label': '글', ...bind('text') }), h('div', { class: 'formfoot' }, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: d.quote, onchange(e) { d.quote = this.checked; e.target.closest('form').querySelector('textarea').classList.toggle('big', d.quote); } }), '인용처럼 크게'))),
         it.type === 'link' && h('label', {}, h('span', { class: 'lab' }, '제목'), h('input', { class: 'field', ...bind('title') })),
@@ -1167,7 +1193,7 @@ function openDetail(id, editing = false) {
         if (c.id === editCm) {
           const ta = h('textarea', { class: 'field', rows: 3, 'aria-label': '코멘트 수정', value: c.text });
           const done = () => { editCm = null; panel?.update(); };
-          const ok = () => { const text = ta.value.trim(); if (!text) return; if (text !== c.text) save(store.update(`comments/${id}/${c.id}`, { text, mentions: tagged(text), editedAt: store.now() })); done(); };
+          const ok = async () => { const text = ta.value.trim(); if (!text) return; if (text === c.text || await save(store.update(`comments/${id}/${c.id}`, { text, mentions: tagged(text), editedAt: store.now() }))) done(); };
           ta.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) ok(); if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing) { e.preventDefault(); done(); } });
           setTimeout(() => ta.focus());
           return h('div', { class: 'cm', 'data-cid': c.id, 'data-editing': true }, h('div', { style: 'position:relative' }, ta, mentionBox(ta)), h('div', { class: 'formfoot', style: 'justify-content:flex-end' }, h('button', { type: 'button', class: 'btn', onclick: done }, '취소'), h('button', { type: 'button', class: 'btn pri', onclick: ok }, '저장')));
@@ -1225,33 +1251,49 @@ function openVersions() {
 async function restore(id) {
   if (!await confirmBox('내 보드를 이 버전으로 되돌릴까요? 지금 보드는 버전으로 저장해 둘게요.', '되돌리기')) return;
   const v = S.versions[id]; if (!v) return;
-  const mine = clone(v.items?.[S.who]); Object.keys(mine || {}).forEach(k => S.mine.add(k));
-  save(store.update('', { [`versions/${store.newId()}`]: snapshot('되돌리기 전 자동 저장'), [`items/${S.who}`]: mine }));
+  const who = S.who, mine = clone(v.items?.[who]); Object.keys(mine || {}).forEach(k => S.mine.add(k));
+  const done = await save((async () => {
+    const backup = snapshot('되돌리기 전 자동 저장');
+    backup.items[who] = (await store.get(`items/${who}`)) || {};
+    await store.update('', { [`versions/${store.newId()}`]: backup, [`items/${who}`]: mine });
+  })());
+  if (!done) return;
   S.version = null; S.tab = S.who; draw(); toast('내 보드를 되돌렸어요.');
 }
 
 /* ───────── 무드 읽기 ───────── */
-const mood = { scope: null, busy: false, msg: '', pick: null };
+const MAX_PICS = 24, MAX_PIC_CHARS = 12e6;
+const mood = { scope: null, busy: false, msg: '', pick: null, t0: 0 };
+const elapsed = () => { const s = Math.floor((Date.now() - mood.t0) / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
 async function gather(scope) {
   const owners = scope === 'both' ? IDS : [scope];
   const cards = owners.flatMap(o => listOf(o, S.items || {}));
-  const withPic = cards.filter(c => c.type === 'image' || (c.type === 'link' && c.thumb)).sort((a, b) => b.createdAt - a.createdAt);
-  const pics = new Map();
-  await Promise.all(withPic.slice(0, 24).map(async c => {
-    try {
-      const src = c.blobId ? await loadBlob(c.blobId) : c.src || c.thumb;
-      const { data } = toJpeg(await loadImg(src, !c.blobId), 768, .8);
-      pics.set(c.id, data.split(',')[1]);
-    } catch { /* 이미지 없이 글자 정보만 보낸다 */ }
-  }));
+  // 이미지 카드 먼저, 남는 자리에 링크 썸네일. 각각 최근 것부터. 읽지 못한 것은 다음 후보로 채운다.
+  const newest = f => cards.filter(f).sort((a, b) => b.createdAt - a.createdAt);
+  const queue = [...newest(c => c.type === 'image'), ...newest(c => c.type === 'link' && c.thumb)];
+  const enc = (img, side, q) => toJpeg(img, side, q).data.split(',')[1];
+  let got = [];
+  while (got.length < MAX_PICS && queue.length) {
+    got.push(...(await Promise.all(queue.splice(0, MAX_PICS - got.length).map(async c => {
+      try {
+        const img = await loadImg(c.blobId ? await within(loadBlob(c.blobId), 10000) : c.src || c.thumb, !c.blobId);
+        return { id: c.id, img, data: enc(img, 768, .8) };
+      } catch { return null; } // 이미지 없이 글자 정보만 보낸다
+    }))).filter(Boolean));
+  }
+  const total = () => got.reduce((n, p) => n + p.data.length, 0);
+  for (const [side, q] of [[640, .7], [512, .6], [384, .5]]) { if (total() <= MAX_PIC_CHARS) break; got.forEach(p => { p.data = enc(p.img, side, q); }); }
+  while (total() > MAX_PIC_CHARS) got.pop();
+  const pics = new Map(got.map(p => [p.id, p.data]));
+  const clip = s => (s.length > 2000 ? `${s.slice(0, 2000)}… (뒤는 줄임)` : s);
   const parts = [{ text: `범위: ${SCOPES[scope]}. 카드 ${cards.length}개. 아래 카드를 읽고 JSON 으로 답한다.` }];
   cards.forEach((c, i) => {
     const pic = pics.get(c.id);
     const line = [`[카드 ${i + 1}] ${PEOPLE[c.owner]}`];
     if (c.type === 'image') line.push(pic ? '이미지(바로 뒤에 첨부)' : `이미지(첨부 없음${c.src ? `, 주소 ${c.src}` : ''})`);
     if (c.type === 'link') line.push(`링크(${{ video: '영상', audio: '음악·소리' }[c.kind] || '페이지'}) 제목: ${c.title || '없음'} / ${c.provider || ''} / ${c.url}${pic ? ' / 썸네일 첨부' : ''}`);
-    if (c.type === 'text') line.push(`글${c.tone === 'quote' ? '(크게 강조)' : ''}: ${c.text}`);
-    if (c.note) line.push(`메모: ${c.note}`);
+    if (c.type === 'text') line.push(`글${c.tone === 'quote' ? '(크게 강조)' : ''}: ${clip(c.text)}`);
+    if (c.note) line.push(`메모: ${clip(c.note)}`);
     parts.push({ text: line.join('\n') });
     if (pic) parts.push({ inlineData: { mimeType: 'image/jpeg', data: pic } });
   });
@@ -1262,15 +1304,20 @@ async function runMood() {
   const scope = mood.scope, n = (scope === 'both' ? IDS : [scope]).reduce((s, o) => s + listOf(o, S.items || {}).length, 0);
   if (n < 3) { mood.msg = '카드가 3개는 있어야 읽을 수 있어요.'; panel?.update(); return; }
   const by = S.who;
-  mood.busy = true; mood.msg = ''; panel?.update();
+  mood.busy = true; mood.msg = '읽는 중이에요. 2~3분쯤 걸려요.'; mood.t0 = Date.now(); panel?.update();
+  const timer = setInterval(() => { if (panel?.kind === 'mood') panel.update(); }, 1000);
+  let id = null;
   try {
     const { parts, count } = await gather(scope);
     const result = shapeMood(await store.readMood({ parts, scope }), scope);
-    const id = store.newId();
-    await store.set(`analyses/${id}`, { by, scope, createdAt: store.now(), itemCount: count, result });
-    mood.pick = id;
+    const key = store.newId();
+    await store.set(`analyses/${key}`, { by, scope, createdAt: store.now(), itemCount: count, result });
+    mood.pick = id = key; mood.msg = '';
   } catch (e) { console.error('무드 읽기 실패', e); mood.msg = '지금은 읽지 못했어요. 잠시 뒤 다시 눌러 주세요.'; }
-  mood.busy = false; if (panel?.kind === 'mood') panel.update();
+  clearInterval(timer); mood.busy = false;
+  if (panel?.kind === 'mood') panel.update();
+  else if (id) toast('무드 읽기가 끝났어요', '보기', () => openMood(id), 20000);
+  else toast(mood.msg);
 }
 function searchLink(r) {
   const q = encodeURIComponent(r.query || r.title);
@@ -1291,14 +1338,15 @@ function moodView(id, a) {
     r.forPodcast && sec('팟캐스트로 옮기면', [['말투', 'voice'], ['소리', 'sound'], ['표지', 'cover']].filter(([, k]) => r.forPodcast[k]).map(([t, k]) => def(t, r.forPodcast[k]))),
     arr(r.recommend).length && sec('더 볼 것', arr(r.recommend).map(x => { const [n, u] = searchLink(x); const d = def(x.title, x.why, h('span', { class: 'kind' }, x.kind)); d.append(extLink(u, { class: 'txt', style: 'font-size:13px;text-decoration:none' }, `${n}에서 찾기`)); return d; })));
 }
-function openMood() {
-  mood.scope = S.who; mood.msg = ''; mood.pick = null;
+function openMood(pick = null) {
+  if (!mood.busy) { mood.scope = S.who; mood.msg = ''; }
+  mood.pick = pick;
   openPanel({ title: '무드 읽기', kind: 'mood', build(body) {
     const seg = h('div', { class: 'seg', role: 'radiogroup', 'aria-label': '읽을 보드', onkeydown(e) {
       const d = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key]; if (!d || mood.busy) return; e.preventDefault();
       const ks = Object.keys(SCOPES); mood.scope = ks[(ks.indexOf(mood.scope) + d + 3) % 3]; mood.msg = ''; panel.update(); seg.querySelector('[aria-checked=true]').focus();
     } }, Object.entries(SCOPES).map(([k, t]) => h('button', { type: 'button', role: 'radio', 'data-k': k, onclick() { if (mood.busy) return; mood.scope = k; mood.msg = ''; panel.update(); } }, t)));
-    const btn = h('button', { type: 'button', class: 'btn pri go', onclick: runMood }), msg = h('p', { class: 'msg', role: 'status' }), out = h('div');
+    const btn = h('button', { type: 'button', class: 'btn pri go', onclick: runMood }, '읽기'), txt = h('span'), clock = h('span', { class: 'clock', 'aria-hidden': 'true' }), msg = h('p', { class: 'msg', role: 'status' }, txt, clock), out = h('div');
     body.append(seg, btn, msg, out);
     const paint = once((as, cur) => {
       const rest = as.filter(([id]) => id !== cur?.[0]);
@@ -1306,7 +1354,7 @@ function openMood() {
     });
     return () => {
       seg.querySelectorAll('button').forEach(b => { const on = b.dataset.k === mood.scope; b.setAttribute('aria-checked', on); b.tabIndex = on ? 0 : -1; });
-      btn.disabled = mood.busy; btn.textContent = mood.busy ? '읽는 중이에요' : '읽기'; msg.textContent = mood.msg; msg.hidden = !mood.msg;
+      btn.disabled = mood.busy; if (txt.textContent !== mood.msg) txt.textContent = mood.msg; clock.textContent = mood.busy ? elapsed() : ''; msg.hidden = !mood.msg;
       const as = Object.entries(S.analyses).sort((a, b) => b[1].createdAt - a[1].createdAt), cur = as.find(([id]) => id === mood.pick) || as[0];
       paint([as.map(([id]) => id), cur?.[0]], as, cur);
     };
@@ -1345,16 +1393,18 @@ addEventListener('drop', e => {
 });
 
 /* ───────── 접속 신호와 시작 ───────── */
-let unSeen, unLeave;
-function beat() { if (S.ready && S.who && !S.dead) store.set(`presence/${S.who}`, { at: store.now(), tab: S.tab }).catch(() => {}); }
+// 접속마다 presence/<who>/<connId> 를 따로 써서, 탭 하나가 닫혀도 같은 사람의 다른 탭은 남는다.
+let unSeen, unLeave, seat = null;
+function leave() { if (!seat) return; unLeave?.(); store.remove(seat).catch(() => {}); seat = null; }
+function arrive() { leave(); seat = `presence/${S.who}/${store.newId()}`; unLeave = store.onLeaveRemove(seat); beat(); }
+function beat() { if (seat && !S.dead) store.set(seat, { at: store.now(), tab: S.tab }).catch(() => {}); }
 function enter() {
   unSeen?.(); S.seen = null;
   unSeen = store.sub(`seen/${S.who}`, v => { S.seen = v; draw(); }, broken);
-  unLeave = store.onLeaveRemove(`presence/${S.who}`); beat(); draw();
+  arrive(); draw();
 }
 function become(w) {
-  const old = S.who;
-  if (S.ready && old) { unLeave?.(); store.remove(`presence/${old}`).catch(() => {}); }
+  leave();
   S.who = w; S.tab = w; S.version = null; S.compose = null; S.draft = { link: '', text: '', quote: false, comments: {}, edits: {} };
   mem.set('mb:who', w); try { sessionStorage.setItem('mb:who', w); } catch { /* 무시 */ }
   closePanel(); ui?.grids.forEach(g => g.destroy()); frame(); draw();
@@ -1385,7 +1435,7 @@ async function main() {
   let t;
   store.onConnection(on => {
     clearTimeout(t);
-    if (on) { S.online = true; if (S.who) { unLeave?.(); unLeave = store.onLeaveRemove(`presence/${S.who}`); beat(); } draw(); }
+    if (on) { S.online = true; if (S.who) arrive(); draw(); }
     else t = setTimeout(() => { S.online = false; draw(); }, 4000); // 처음 붙는 동안의 깜빡임을 피한다
   });
   if (S.who) enter();
