@@ -10,4 +10,5 @@ window.MB_CONFIG = {
   },
   appCheckSiteKey: "6LcOBVYuAAAAALBAz1sWQE2q85IapXrlZMJjY0Su",
   aiModel: "gemini-helium",
+  googleOnly: true,
 };

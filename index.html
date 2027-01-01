@@ -430,7 +430,17 @@ class FirebaseStore {
     }
     const auth = U.getAuth(this.app);
     await auth.authStateReady();
-    if (!auth.currentUser) await U.signInAnonymously(auth);
+    if (CFG.googleOnly) {
+      // 초대된 Google 계정만 들어온다. 누가 초대됐는지는 보안 규칙이 정한다.
+      if (auth.currentUser?.isAnonymous) await U.signOut(auth);
+      if (!auth.currentUser) await new Promise(done => signInScreen(async say => {
+        const p = new U.GoogleAuthProvider(); p.setCustomParameters({ prompt: 'select_account' });
+        try { await U.signInWithPopup(auth, p); done(); }
+        catch (e) { console.error(e); say('들어오지 못했어요. 팝업이 막혀 있으면 허용한 뒤 다시 눌러 주세요.'); }
+      }));
+      this.email = auth.currentUser.email;
+      this.signOut = () => U.signOut(auth);
+    } else if (!auth.currentUser) await U.signInAnonymously(auth);
     this.db = D.getDatabase(this.app);
     D.onValue(D.ref(this.db, '.info/serverTimeOffset'), s => { this.offset = s.val() || 0; });
   }
@@ -945,6 +955,19 @@ class Grid {
 let ui = null;
 function screen(...kids) { ui?.grids?.forEach(g => g.destroy()); ui = null; app.replaceChildren(h('main', { class: 'full-screen' }, ...kids)); }
 function fail(msg) { S.dead = true; closePanel(); closeMenu(); screen(h('p', { role: 'alert' }, msg)); }
+function signInScreen(go) {
+  const msg = h('p', { class: 'msg', role: 'status', style: 'margin-top:14px;font-size:13px' });
+  let busy = false;
+  screen(h('h1', { style: 'font-size:17px;font-weight:500' }, 'Google 계정으로 들어와 주세요'),
+    h('p', { style: 'margin:8px 0 20px;font-size:13px;opacity:.7' }, '초대된 계정만 볼 수 있어요.'),
+    h('button', { type: 'button', class: 'btn pri', async onclick() { if (busy) return; busy = true; msg.textContent = ''; await go(t => { msg.textContent = t; }); busy = false; } }, 'Google로 들어오기'), msg);
+}
+function deniedScreen() {
+  S.dead = true; closePanel(); closeMenu();
+  screen(h('p', { role: 'alert' }, '이 계정은 초대되지 않았어요.'),
+    h('p', { style: 'margin:8px 0 20px;font-size:13px;opacity:.7' }, store.email || ''),
+    h('button', { type: 'button', class: 'btn', async onclick() { await store.signOut().catch(() => {}); location.reload(); } }, '다른 계정으로 들어오기'));
+}
 function chooser() {
   screen(h('h1', { style: 'font-size:17px;font-weight:500' }, '누구로 들어올까요?'),
     h('div', { class: 'pick' }, IDS.map(w => h('button', { type: 'button', 'data-who': w, onclick: () => become(w) }, PEOPLE[w]))));
@@ -1411,7 +1434,7 @@ function become(w) {
   if (S.ready) enter();
 }
 const isDenied = e => /permission[_-]denied/i.test(`${e?.code} ${e?.message}`);
-function broken(e) { if (S.dead) return; console.error(e); fail(isDenied(e) ? DENIED : '보드에 연결하지 못했어요. 잠시 뒤 다시 열어 주세요.'); }
+function broken(e) { if (S.dead) return; console.error(e); if (isDenied(e) && store?.signOut) return deniedScreen(); fail(isDenied(e) ? DENIED : '보드에 연결하지 못했어요. 잠시 뒤 다시 열어 주세요.'); }
 function gotItems(v) {
   S.items = v || {};
   const ids = IDS.flatMap(o => Object.keys(S.items[o] || {}));
@@ -1429,6 +1452,7 @@ async function main() {
   store = LOCAL ? new LocalStore(KEY) : new FirebaseStore(KEY);
   try { await store.init(); } catch (e) { return broken(e); }
   if (S.dead) return;
+  if (!ui) { if (PEOPLE[S.who]) become(S.who); else chooser(); }
   S.ready = true;
   store.sub('items', gotItems, broken);
   for (const k of ['comments', 'versions', 'analyses', 'presence']) store.sub(k, v => { S[k] = v || {}; draw(); }, broken);
